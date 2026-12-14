@@ -156,10 +156,110 @@ fail:
     return rc;
 }
 
-/* Match the board rather than just the Navi 31 PCI ID shared by several models. */
+/* Device support is decided by capability. Every feature Citron needs is
+ * checked and reported one at a time. Feature flags are not trusted on their
+ * own, because a driver can advertise a feature the device does not actually
+ * back up, so the cooperative matrix shapes the kernels use are verified by
+ * enumeration. subgroupSizeControl only selects the wave32 pipeline variants
+ * and falls back to wave64, so it is reported but does not gate support. Only
+ * AMD GPUs are accepted, matching the tuning target. */
+static int citron_gpu_supported(VkInstance instance, uint32_t index, VkPhysicalDevice gpu,
+                                const VkPhysicalDeviceProperties *props) {
+    int ok = 1;
+    fprintf(stderr, "GPU %u: %s:\n", index, props->deviceName);
+
+#define FEATURE(name, condition) do { \
+        int yes = (condition); \
+        fprintf(stderr, "  %s: %s\n", name, yes ? "yes" : "no"); \
+        if (!yes) ok = 0; \
+    } while (0)
+
+    FEATURE("vendorID (AMD 0x1002)", props->vendorID == 0x1002);
+    if (!ok) goto done;
+
+    uint32_t family_count = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &family_count, NULL);
+    VkQueueFamilyProperties *families = calloc(family_count ? family_count : 1, sizeof(*families));
+    uint32_t compute_families = 0;
+    if (families) {
+        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &family_count, families);
+        for (uint32_t i = 0; i < family_count; ++i)
+            if (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) ++compute_families;
+        free(families);
+    }
+    FEATURE("compute queue", compute_families);
+
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrix = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    VkPhysicalDeviceVulkan12Features v12 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &matrix};
+    VkPhysicalDeviceVulkan11Features v11 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &v12};
+    VkPhysicalDeviceVulkan13Features v13 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = &v11};
+    VkPhysicalDeviceFeatures2 features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v13};
+    vkGetPhysicalDeviceFeatures2(gpu, &features);
+    FEATURE("shaderIntegerDotProduct", v13.shaderIntegerDotProduct);
+    FEATURE("shaderStorageBufferArrayNonUniformIndexing", v12.shaderStorageBufferArrayNonUniformIndexing);
+    FEATURE("vulkanMemoryModel", v12.vulkanMemoryModel);
+    FEATURE("shaderFloat16", v12.shaderFloat16);
+    FEATURE("shaderInt8", v12.shaderInt8);
+    FEATURE("storageBuffer16BitAccess", v11.storageBuffer16BitAccess);
+    FEATURE("cooperativeMatrix", matrix.cooperativeMatrix);
+    fprintf(stderr, "  subgroupSizeControl (wave32, optional): %s\n",
+            v13.subgroupSizeControl ? "yes" : "no");
+
+    uint32_t ext_count = 0;
+    vkEnumerateDeviceExtensionProperties(gpu, NULL, &ext_count, NULL);
+    VkExtensionProperties *extensions = calloc(ext_count ? ext_count : 1, sizeof(*extensions));
+    int coopmat_ext = 0;
+    if (extensions) {
+        vkEnumerateDeviceExtensionProperties(gpu, NULL, &ext_count, extensions);
+        for (uint32_t i = 0; i < ext_count; ++i)
+            coopmat_ext += !strcmp(extensions[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+        free(extensions);
+    }
+    FEATURE("VK_KHR_cooperative_matrix", coopmat_ext);
+
+    // Resolve the entry point dynamically: not every Vulkan loader exports
+    // every KHR symbol, and an unresolved direct call fails at load time.
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR get_matrix_properties =
+        (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)vkGetInstanceProcAddr(
+            instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+    int f16_shapes = 0, i8_shapes = 0;
+    if (coopmat_ext && get_matrix_properties) {
+        uint32_t shape_count = 0;
+        get_matrix_properties(gpu, &shape_count, NULL);
+        VkCooperativeMatrixPropertiesKHR *shapes =
+            calloc(shape_count ? shape_count : 1, sizeof(*shapes));
+        if (shapes && get_matrix_properties(gpu, &shape_count, shapes) == VK_SUCCESS) {
+            for (uint32_t i = 0; i < shape_count; ++i) {
+                const VkCooperativeMatrixPropertiesKHR *s = &shapes[i];
+                if (s->scope != VK_SCOPE_SUBGROUP_KHR || s->MSize != 16 || s->NSize != 16) continue;
+                if (s->AType == VK_COMPONENT_TYPE_FLOAT16_KHR && s->BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                    s->ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR)
+                    f16_shapes = 1;
+                if (!s->saturatingAccumulation && s->AType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                    s->BType == VK_COMPONENT_TYPE_SINT8_KHR && s->ResultType == VK_COMPONENT_TYPE_SINT32_KHR)
+                    i8_shapes = 1;
+            }
+        }
+        free(shapes);
+    }
+    FEATURE("cooperative matrix 16x16 f16->f32", f16_shapes);
+    FEATURE("cooperative matrix 16x16 s8->s32", i8_shapes);
+
+#undef FEATURE
+done:
+    fprintf(stderr, "%s is %ssupported\n", props->deviceName, ok ? "" : "not ");
+    return ok;
+}
+
 static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu,
                            VkPhysicalDeviceProperties *props, char *error) {
     VkResult rc;
+    int seen = 0;
     do {
         uint32_t count = 0;
         rc = vkEnumeratePhysicalDevices(instance, &count, NULL);
@@ -172,14 +272,11 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
             for (uint32_t i = 0; i < count; ++i) {
                 if (index >= 0 && i != (uint32_t)index) continue;
                 vkGetPhysicalDeviceProperties(devices[i], props);
-                if (props->vendorID == 0x1002 && strstr(props->deviceName, "7900 XTX")) {
+                seen = 1;
+                if (citron_gpu_supported(instance, i, devices[i], props)) {
                     *gpu = devices[i];
                     free(devices);
                     return VK_SUCCESS;
-                }
-                if (index >= 0) {
-                    snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128,
-                             "Vulkan GPU %d is %s. Citron requires a Radeon RX 7900 XTX.", index, props->deviceName);
                 }
             }
         }
@@ -187,10 +284,12 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
     } while (rc == VK_INCOMPLETE);
     if (rc != VK_SUCCESS) return rc;
     if (!error[0]) {
-        if (index >= 0)
+        if (seen)
+            snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128, "%s is not supported", props->deviceName);
+        else if (index >= 0)
             snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128, "Vulkan GPU index %d was not found", index);
         else
-            strcpy(error, "No Radeon RX 7900 XTX is visible to Vulkan");
+            strcpy(error, "No Vulkan GPU is visible");
     }
     return VK_ERROR_INITIALIZATION_FAILED;
 }

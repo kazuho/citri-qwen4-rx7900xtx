@@ -17,6 +17,7 @@ task native: :submodule do
     options << "-D#{key}=#{ENV.fetch(key)}" if ENV.key?(key)
   end
   sh 'cmake', '-S', 'ext/citron', '-B', NATIVE_BUILD, '-DCMAKE_BUILD_TYPE=Release',
+     '-DGGML_NATIVE=OFF',
      "-DRUBY_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyhdrdir')}",
      "-DRUBY_ARCH_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyarchhdrdir')}",
      "-DRUBY_DLEXT=#{RbConfig::CONFIG.fetch('DLEXT')}", *options
@@ -60,6 +61,7 @@ desc 'Build the optional llama.cpp Vulkan comparison tools (LLAMA_BUILD can sele
 task reference: :submodule do
   unless ENV.key?('LLAMA_BUILD')
     sh 'cmake', '-S', LLAMA_SRC, '-B', LLAMA_BUILD, '-DCMAKE_BUILD_TYPE=Release',
+       '-DGGML_NATIVE=OFF',
        '-DBUILD_SHARED_LIBS=ON', '-DGGML_VULKAN=ON', '-DLLAMA_BUILD_TESTS=OFF',
        '-DLLAMA_BUILD_EXAMPLES=ON', '-DLLAMA_BUILD_UI=OFF', '-DLLAMA_BUILD_APP=OFF'
     sh 'cmake', '--build', LLAMA_BUILD, '--parallel', JOBS, '--target', 'llama-debug', 'llama-completion', 'llama-server'

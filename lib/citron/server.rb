@@ -109,9 +109,15 @@ module Citron
     end
 
     def http(host, port, ui)
-      server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
+      # WEBrick listens through Socket.tcp_server_sockets, which sets
+      # SO_REUSEADDR. On Windows, that lets Citron bind a port that another
+      # program already serves, and the other program keeps receiving the
+      # requests. TCPServer.new fails with EADDRINUSE instead.
+      exclusive = Gem.win_platform?
+      server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DoNotListen: exclusive, DocumentRoot: ui, AccessLog: [],
         DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
           'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
+      server.listeners << TCPServer.new(host, port) if exclusive
       %w[/v1 /props /slots /health /tools].each do |prefix|
         server.mount_proc(prefix) { |req,res| handle(req,res) }
       end

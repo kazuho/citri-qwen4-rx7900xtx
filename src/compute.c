@@ -172,14 +172,15 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
             for (uint32_t i = 0; i < count; ++i) {
                 if (index >= 0 && i != (uint32_t)index) continue;
                 vkGetPhysicalDeviceProperties(devices[i], props);
-                if (props->vendorID == 0x1002 && strstr(props->deviceName, "7900 XTX")) {
+                if (props->vendorID == 0x1002 && (strstr(props->deviceName, "7900 XTX") ||
+                    (index >= 0 && strstr(props->deviceName, "W7900")))) {
                     *gpu = devices[i];
                     free(devices);
                     return VK_SUCCESS;
                 }
                 if (index >= 0) {
                     snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128,
-                             "Vulkan GPU %d is %s. Citron requires a Radeon RX 7900 XTX.", index, props->deviceName);
+                             "Vulkan GPU %d is %s. Citron requires a Radeon RX 7900 XTX or explicitly selected W7900.", index, props->deviceName);
                 }
             }
         }

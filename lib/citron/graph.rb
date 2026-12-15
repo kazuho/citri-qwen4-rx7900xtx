@@ -88,7 +88,7 @@ module Citron
 
     def run(resident: false, previous: nil, gpu_index: nil, readback: true, last_prompt_lane: nil, lifetime: nil)
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
-      Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime) do |ctx, arena|
+      Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime, upload: resident) do |ctx, arena|
         @ctx = ctx
         name = Compute.device_name(ctx).to_s
         masks = workspace_masks if workspace_bytes

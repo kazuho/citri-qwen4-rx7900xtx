@@ -208,7 +208,7 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
     return VK_ERROR_INITIALIZATION_FAILED;
 }
 
-int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes) {
+int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes, int host_staging) {
     device_error[0] = 0;
     Compute *c = calloc(1, sizeof(*c));
     if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -288,7 +288,9 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
     }
     c->family = family;
     if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
-    CHECK(create_mapped_buffer(c,bytes,0));
+    // An arena that citron_upload copies to device memory is staged in
+    // system memory, so loading it does not hold a second copy in VRAM.
+    CHECK(create_mapped_buffer(c,bytes,host_staging));
     if (shared_buffers>6) { rc=VK_ERROR_INITIALIZATION_FAILED; goto fail; }
     uint32_t bindings = c->bindings = (host_table_bytes ? 2 : 1) + shared_buffers;
     VkDescriptorSetLayoutBinding binding[8];

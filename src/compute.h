@@ -8,7 +8,7 @@ int citron_add_variant(Compute *c, const uint32_t *code, size_t length, uint32_t
 int citron_add_wave32_variant(Compute *c, const uint32_t *code, size_t length, uint32_t count, const uint32_t *values);
 int citron_add_matrix_kernel(Compute *c, const uint32_t *code, size_t length, int single_wave);
 int citron_add_kernel(Compute *c, const uint32_t *code, size_t length);
-int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes);
+int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t length, Compute *parent, int gpu_index, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128], int profile_decode, uint32_t host_table_bytes, uint32_t shared_buffers, uint32_t workspace_bytes, int host_staging);
 uint32_t citron_mapped_bytes(Compute *c);
 void *citron_mapped(Compute *c);
 const char *citron_device_name(Compute *c);

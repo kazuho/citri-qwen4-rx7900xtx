@@ -44,8 +44,8 @@ static Context *context(VALUE value) {
 static Compute *gpu(VALUE value) { return context(value)->gpu; }
 
 static VALUE create(int argc, VALUE *argv, VALUE self) {
-    VALUE bytes, shader, parent, profile, table, shared, workspace, gpu_index;
-    rb_scan_args(argc, argv, "71", &bytes, &shader, &parent, &profile, &table, &shared, &workspace, &gpu_index);
+    VALUE bytes, shader, parent, profile, table, shared, workspace, gpu_index, staging;
+    rb_scan_args(argc, argv, "72", &bytes, &shader, &parent, &profile, &table, &shared, &workspace, &gpu_index, &staging);
     int index = NIL_P(gpu_index) ? -1 : NUM2INT(gpu_index);
     if (!NIL_P(gpu_index) && index < 0) rb_raise(rb_eArgError, "GPU index must be nonnegative");
     Context *ancestor = NIL_P(parent) ? NULL : context(parent);
@@ -57,7 +57,7 @@ static VALUE create(int argc, VALUE *argv, VALUE self) {
     char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
     int status = citron_create(&ctx->gpu, NUM2UINT(bytes), (const void *)RSTRING_PTR(shader),
                            RSTRING_LEN(shader), ancestor ? ancestor->gpu : NULL, index, device_error, NUM2INT(profile),
-                           NUM2UINT(table), NUM2UINT(shared), NUM2UINT(workspace));
+                           NUM2UINT(table), NUM2UINT(shared), NUM2UINT(workspace), RTEST(staging));
     if (*device_error) rb_raise(rb_eArgError, "%s", device_error);
     if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
     ctx->parent = ancestor;

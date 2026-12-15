@@ -7,8 +7,8 @@ module Citron
     LOOP_MIXERS = [15,19,23,27].freeze
 
     # RADV exposes a 32-bit storage buffer range, and the Windows driver a
-    # little less (Compute::MAX_ARENA_BYTES). Larger context allocations may
-    # require fewer layers in an arena, even with compact weights.
+    # 2 GiB buffer size (Compute::MAX_ARENA_BYTES). Larger context allocations
+    # may require fewer layers in an arena, even with compact weights.
     def self.groups(model, layers, capacity, batch, taps: nil, looped: nil, **options)
       if looped && (layers.to_a != (0...40).to_a ||
           model.metadata.values_at('qwen4exp.embedding_length','qwen4exp.hyper_connection.count','qwen4exp.expert_count') != [2048,4,256])

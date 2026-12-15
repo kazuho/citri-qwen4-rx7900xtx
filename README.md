@@ -136,7 +136,7 @@ Citron writes the response as UTF-8 with LF line endings, the same bytes as on L
 
 ### Differences from Linux
 
-- **Arena size.** The Windows driver refuses host-visible allocations larger than 4 GiB − 256 KiB. Upstream allows arenas up to 4 GiB − 1 byte. On Windows, Citron splits layer groups until each arena fits in 0xFFFC0000 bytes. To change the limit, set `CITRON_MAX_ARENA_BYTES`.
+- **Arena size.** The Windows driver reports a `maxBufferSize` of 2 GiB. Upstream allows arenas up to 4 GiB − 1 byte. On Windows, Citron splits layer groups until each arena fits in 2 GiB. This changes the layout only above about 557,056 tokens of context. To change the limit, set `CITRON_MAX_ARENA_BYTES`.
 - **Video memory.** The card usually also drives the desktop, and other programs can use several GiB of VRAM. While Citron loads a layer group, it keeps two copies of that group's arena, at most 4 GiB extra.
 - **Wave size.** The driver runs compute shaders as wave64 unless Citron requests wave32. The throughput figures in this README come from RADV on Linux.
 - **Busy ports.** If another program already listens on the `--listen` port, Citron stops with `EADDRINUSE`.

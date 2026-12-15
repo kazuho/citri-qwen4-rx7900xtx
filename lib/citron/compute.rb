@@ -69,10 +69,11 @@ module Citron
     end
 
     # RADV accepts an arena up to the 32-bit storage buffer range. The AMD
-    # driver for Windows (26.11.2, RX 7900 XTX) refuses host-visible
-    # allocations above 4 GiB - 256 KiB, although maxStorageBufferRange is
-    # 4 GiB - 1. Layer groups split until each arena fits this limit.
-    MAX_ARENA_BYTES = Integer(ENV.fetch('CITRON_MAX_ARENA_BYTES', Gem.win_platform? ? 0xfffc_0000 : 0xffff_ffff))
+    # driver for Windows (26.11.2, RX 7900 XTX) reports a maxBufferSize of
+    # 2 GiB. It allocates larger buffers, but with arenas above 2 GiB the
+    # shaders returned wrong results or hung the GPU. Layer groups split
+    # until each arena fits this limit.
+    MAX_ARENA_BYTES = Integer(ENV.fetch('CITRON_MAX_ARENA_BYTES', Gem.win_platform? ? 0x8000_0000 : 0xffff_ffff))
 
     def self.open(bytes, shader, parent: nil, gpu_index: nil, profile_decode: false, host_table_bytes: 0, shared_buffers: 0, workspace_bytes: 0, lifetime: nil)
       raise RangeError, "arena size #{bytes} is outside 1..#{MAX_ARENA_BYTES} bytes" unless bytes.between?(1, MAX_ARENA_BYTES)

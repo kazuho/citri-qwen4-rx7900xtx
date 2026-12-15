@@ -64,8 +64,19 @@ static VALUE compact(VALUE self, VALUE format, VALUE input, VALUE output, VALUE 
 
 static VALUE map(VALUE self, VALUE fd, VALUE size) {
     size_t bytes = NUM2SIZET(size);
+#ifdef _WIN32
+    // IO#fileno is a C runtime descriptor. The mapping API needs its OS handle.
+    HANDLE file = (HANDLE)rb_w32_get_osfhandle(NUM2INT(fd));
+    if (file == INVALID_HANDLE_VALUE) rb_sys_fail("get_osfhandle");
+    void *p = citron_map_weights(file, bytes);
+    if (!p) {
+        errno = rb_w32_map_errno(GetLastError());
+        rb_sys_fail("MapViewOfFile");
+    }
+#else
     void *p = citron_map_weights(NUM2INT(fd), bytes);
     if (!p) rb_sys_fail("mmap");
+#endif
     return citron_buffer(p, bytes, Qnil, 1);
 }
 

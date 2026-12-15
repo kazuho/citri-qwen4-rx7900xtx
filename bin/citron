@@ -94,6 +94,8 @@ begin
   else
     abort 'Server options require --listen' unless server_options.empty?
     require_relative '../lib/citron'
+    require_relative '../lib/citron/console'
+    Citron::Console.utf8_stdout
     Citron::Generation.run(model, $stdin.binmode, limit, context_size: context_size, gpu_index: gpu_index,
                            draft: draft, looped: looped, langfix: langfix, **request_defaults, **generation_options)
   end

@@ -127,6 +127,8 @@ module Citron
     # built from one range without the general path's per-token pack,
     # byteslice and unpack (about 90 ms for a 65,024-token prefill, now 60).
     def append_text(ids, slot, upcoming, base)
+      # flatten! below returns nil for an empty list (sync with no new tokens).
+      return ''.b if ids.empty?
       n = ids.size
       t = (upcoming...upcoming+n).to_a
       @table << t.zip(t, t, t.map(&:succ), Array.new(n, base)).flatten!.pack('L*')

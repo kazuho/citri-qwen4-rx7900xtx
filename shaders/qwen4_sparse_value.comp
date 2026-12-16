@@ -9,6 +9,7 @@ layout(push_constant) uniform Params {
 } p;
 shared vec4 maxima[8], factors[33*16], correction[33], totals[33];
 shared uint pools[33*4];
+#define KV_STAGE_READ
 #include "qwen4_kv.glsl"
 void main() {
     uint sub=gl_WorkGroupID.y,head=gl_WorkGroupID.z*4,part=gl_WorkGroupID.x,lane=gl_LocalInvocationIndex;

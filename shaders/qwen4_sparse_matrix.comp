@@ -13,6 +13,7 @@ layout(push_constant) uniform Params { uint q,k,v,result,last,selected,gate,head
 #else
 layout(push_constant) uniform Params { uint q,k,v,scratch,last,selected,splits,heads,kvheads,selection_stride,stride,first; } p;
 #endif
+#define KV_STAGE_READ
 #include "qwen4_kv.glsl"
 #define MAT(U) coopmat<float16_t,gl_ScopeSubgroup,16,16,U>
 #define ACC coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
@@ -47,15 +48,15 @@ void main() {
         uint pool=w[p.selected+token*p.selection_stride+(start+cell)/4];
         uint at=((pool*4+cell%4)*p.kvheads+kv)*Q8_HEAD_WORDS;
         uint off=at+wave*16;
-        vec2 ks=unpackHalf2x16(private_words[p.k+at+64+wave]);
-        vec2 vs=unpackHalf2x16(private_words[p.v+at+64+wave]);
-        for(uint i=0;i<8;i++) codes[wave][col][(lane/16)*8+i]=private_words[p.v+off+(lane/16)*8+i];
+        vec2 ks=unpackHalf2x16(KV_READ[p.k+at+64+wave]);
+        vec2 vs=unpackHalf2x16(KV_READ[p.v+at+64+wave]);
+        for(uint i=0;i<8;i++) codes[wave][col][(lane/16)*8+i]=KV_READ[p.v+off+(lane/16)*8+i];
         ACC s=ACC(0.0);
         float first_dot[4];
         [[unroll]] for(uint k=0;k<4;k++) {
             MAT(gl_MatrixUseB) b;
             [[unroll]] for(uint j=0;j<4;j++) {
-                int bits=int(private_words[p.k+off+k*4+j]);
+                int bits=int(KV_READ[p.k+off+k*4+j]);
                 [[unroll]] for(uint i=0;i<4;i++) b[4*j+i]=float16_t(bitfieldExtract(bits,int(i*8),8));
             }
             // Scales vary by cache row and by 32-channel block.

@@ -8,7 +8,39 @@ module Citron
 
     # RADV exposes a 32-bit storage buffer range. Larger context allocations
     # may require fewer layers in an arena, even with compact weights.
-    def self.groups(model, layers, capacity, batch, taps: nil, looped: nil, **options)
+    # Layer groups whose arenas fit the VRAM this process can use: when they
+    # do not, the K/V caches of the first attention layers move to system
+    # memory, one layer at a time.
+    def self.groups(model, layers, capacity, batch, **options)
+      chosen = Graph.host_kv_setting
+      Graph.host_kv_layers = chosen || []
+      groups = build_groups(model, layers, capacity, batch, **options)
+      # The three-pass adapter's passes share arenas; they keep K/V in VRAM.
+      return groups if chosen || options[:looped] || !model.metadata.key?('qwen4exp.attention.recurrent_layers')
+      limit = Graph.vram_limit
+      recurrent = model.metadata.fetch('qwen4exp.attention.recurrent_layers')
+      attention = layers.to_a.select { |layer| recurrent.fetch(layer).zero? }
+      logits = Qwen4.new(model, [], capacity, logits: true, candidates: 20).resident_arena_bytes
+      extra = Graph.extra_vram.values.sum
+      need = lambda do |list|
+        list.sum(&:resident_arena_bytes) + list.first.workspace_bytes.to_i + logits + extra + list.map { |g| g.kv_words.to_i }.max*4
+      end
+      layer_bytes = capacity * 2 * model.metadata.fetch('qwen4exp.attention.head_count_kv') * 68 * 4
+      while (over = need.call(groups) - limit) > 0 && Graph.host_kv_layers.size < attention.size
+        # The prefill copy of a host cache takes about one layer's K/V.
+        more = (over.to_f / layer_bytes).ceil + (Graph.host_kv_layers.empty? ? 1 : 0)
+        Graph.host_kv_layers = attention.first(Graph.host_kv_layers.size + more)
+        groups = build_groups(model, layers, capacity, batch, **options)
+      end
+      unless Graph.host_kv_layers.empty?
+        others = Graph.extra_vram.map { |name,bytes| format(' (%s %.2f GiB)', name, bytes / 1024.0**3) }.join
+        warn format('K/V cache of layers %s in system memory: %.2f GiB of VRAM needed%s, %.2f GiB available',
+                    Graph.host_kv_layers.join(','), need.call(groups) / 1024.0**3, others, limit / 1024.0**3)
+      end
+      groups
+    end
+
+    def self.build_groups(model, layers, capacity, batch, taps: nil, looped: nil, **options)
       if looped && (layers.to_a != (0...40).to_a ||
           model.metadata.values_at('qwen4exp.embedding_length','qwen4exp.hyper_connection.count','qwen4exp.expert_count') != [2048,4,256])
         raise ArgumentError, '--looped requires the 40-layer, four-stream Qwen4-35B-A3B'
@@ -39,6 +71,10 @@ module Citron
       end
       bytes = groups.map(&:scratch_bytes).compact.max
       groups.each { |g| g.workspace_bytes = bytes } if bytes
+      # One VRAM copy, the size of the largest host K/V cache, serves the
+      # prefill attention of every group whose cache is in system memory.
+      stage = groups.map { |g| g.kv_words.to_i }.max
+      groups.each { |g| g.kv_stage_words = stage } if stage&.positive?
       groups
     end
 

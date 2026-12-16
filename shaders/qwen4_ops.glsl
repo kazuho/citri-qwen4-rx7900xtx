@@ -320,6 +320,7 @@ void segment_experts() {
         w[p.b+p.e+dest]=job;
     }
 }
+#define KV_WRITABLE
 #include "qwen4_kv.glsl"
 // One workgroup quantizes both blocks of a pair, so each scale word has one writer.
 void cache_write_pair() {
@@ -335,7 +336,12 @@ void cache_write_pair() {
         barrier();
     }
     vec2 scales=vec2(scratch[0],scratch[32])/127.0;
-    if(lane==0) w[head+Q8_SCALE_OFFSET+pair]=packHalf2x16(scales);
+    if(lane==0) {
+        kv_words[head+Q8_SCALE_OFFSET+pair]=packHalf2x16(scales);
+#ifdef PROMPT
+        kv_stage[head+Q8_SCALE_OFFSET+pair]=packHalf2x16(scales);
+#endif
+    }
     if(lane<16) {
         float scale=scales[lane/8];
         uint bits=0;
@@ -343,7 +349,10 @@ void cache_write_pair() {
             float x=readf(source+lane*4+i);
             bits|=(uint(int(roundEven(scale==0 ? 0 : x/scale)))&255u)<<(8*i);
         }
-        w[head+pair*16+lane]=bits;
+        kv_words[head+pair*16+lane]=bits;
+#ifdef PROMPT
+        kv_stage[head+pair*16+lane]=bits;
+#endif
     }
 }
 void qwen4_op() {

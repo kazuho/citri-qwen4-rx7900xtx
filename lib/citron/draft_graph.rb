@@ -8,6 +8,8 @@ module Citron
     SELECTOR_TABLES = %w[selector_predecessor.weight selector_successor.weight].freeze
     MATRIX_FORMAT = {'BF16'=>16, 'Q8_0'=>40, 'Q6_K'=>46}.freeze
     attr_reader :taps
+    # Device memory of the drafter's arena (its vocabulary table stays in system memory).
+    def vram_bytes = @words*4
 
     def initialize(path,width,target:nil)
       @model = GGUF.new(path)

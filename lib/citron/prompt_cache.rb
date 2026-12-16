@@ -199,6 +199,7 @@ module Citron
       release_graph
       @lifetime = Compute::Lifetime.new
       draft = DraftGraph.new(@draft,8,target:@model) if @draft
+      Graph.extra_vram['DFlash2 drafter'] = draft.vram_bytes if draft
       Qwen4Verifier.open(@model,@capacity,gpu_index:@gpu_index,langfix:@langfix,candidates:candidates,sampling:sampling,
                          taps:draft ? draft.taps : [],batch:batch,ordinary:!draft,looped:@looped,device_features:true,
                          lifetime:@lifetime,prompt_tokens:prompt_tokens) do |target|

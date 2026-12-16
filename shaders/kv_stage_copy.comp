@@ -1,0 +1,13 @@
+#version 460
+// Copy the K and V cache rows before this prefill batch (positions below the
+// batch's first position) from the host cache (binding 8) to the VRAM copy
+// that prefill attention reads (binding 9). gl_WorkGroupID.y picks K or V.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(binding=8,std430) readonly buffer KvWords { uint kv_words[]; };
+layout(binding=9,std430) writeonly buffer KvStage { uint kv_stage[]; };
+layout(push_constant) uniform Params { uint position,stride,k,v; } p;
+void main() {
+    uint words=w[p.position]*p.stride, base=gl_WorkGroupID.y==0 ? p.k : p.v;
+    for(uint i=gl_GlobalInvocationID.x;i<words;i+=gl_NumWorkGroups.x*256) kv_stage[base+i]=kv_words[base+i];
+}

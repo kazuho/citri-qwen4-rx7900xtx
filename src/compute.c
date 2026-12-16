@@ -1,4 +1,8 @@
 #include "compute.h"
+#ifdef _WIN32
+#include <windows.h>
+#include <pdh.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +26,16 @@ struct Compute {
     VkDeviceMemory workspace_memory;
     uint32_t workspace_bytes;
     int owns_workspace, borrows_local;
+    VkBuffer kv_buffer;
+    VkDeviceMemory kv_memory;
+    void *kv_mapped;
+    uint32_t kv_bytes;
+    int kv_separate;
+    // Prefill copy of one group's host K/V cache in VRAM, shared by all groups.
+    VkBuffer kv_stage;
+    VkDeviceMemory kv_stage_memory;
+    uint32_t kv_stage_bytes;
+    int owns_stage;
     uint32_t private_mask, shared_mask;
     VkDeviceMemory local_memory;
     VkBuffer buffer;
@@ -64,6 +78,12 @@ void citron_free(Compute *c) {
         vkFreeMemory(c->device, c->local_memory, NULL);
         vkDestroyBuffer(c->device, c->buffer, NULL);
         vkFreeMemory(c->device, c->memory, NULL);
+        vkDestroyBuffer(c->device, c->kv_buffer, NULL);
+        vkFreeMemory(c->device, c->kv_memory, NULL);
+        if (c->owns_stage) {
+            vkDestroyBuffer(c->device, c->kv_stage, NULL);
+            vkFreeMemory(c->device, c->kv_stage_memory, NULL);
+        }
         if (c->owns_device) vkDestroyDevice(c->device, NULL);
     }
     if (c->owns_device && c->instance) vkDestroyInstance(c->instance, NULL);
@@ -293,20 +313,27 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
     CHECK(create_mapped_buffer(c,bytes,host_staging));
     if (shared_buffers>6) { rc=VK_ERROR_INITIALIZATION_FAILED; goto fail; }
     uint32_t bindings = c->bindings = (host_table_bytes ? 2 : 1) + shared_buffers;
-    VkDescriptorSetLayoutBinding binding[8];
+    VkDescriptorSetLayoutBinding binding[10];
     for (uint32_t i=0; i<bindings; ++i)
         binding[i] = (VkDescriptorSetLayoutBinding){.binding=i, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             .descriptorCount=1, .stageFlags=VK_SHADER_STAGE_COMPUTE_BIT};
     if (workspace_bytes) binding[0].descriptorCount = 2;
+    // Binding 8: the K/V cache, the arena itself unless citron_kv_buffer
+    // places it in system memory.
+    // Binding 9: the K/V cache as prefill attention reads it, the arena
+    // itself or the shared VRAM copy of a host cache.
+    for (uint32_t i=0; i<2; ++i)
+        binding[bindings+i] = (VkDescriptorSetLayoutBinding){.binding=8+i, .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount=1, .stageFlags=VK_SHADER_STAGE_COMPUTE_BIT};
     VkDescriptorSetLayoutCreateInfo sl = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = bindings, .pBindings = binding};
+        .bindingCount = bindings+2, .pBindings = binding};
     CHECK(vkCreateDescriptorSetLayout(c->device, &sl, NULL, &c->set_layout));
     VkPushConstantRange push = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .size = 64};
     VkPipelineLayoutCreateInfo pl = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1, .pSetLayouts = &c->set_layout, .pushConstantRangeCount = 1, .pPushConstantRanges = &push};
     CHECK(vkCreatePipelineLayout(c->device, &pl, NULL, &c->layout));
     CHECK(citron_add_kernel(c, code, length));
-    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bindings + (workspace_bytes != 0)};
+    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bindings + 2 + (workspace_bytes != 0)};
     VkDescriptorPoolCreateInfo dp = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps};
     CHECK(vkCreateDescriptorPool(c->device, &dp, NULL, &c->descriptors));
@@ -317,6 +344,15 @@ int citron_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t le
     VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
         .dstSet = c->set, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &db};
     vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    write.dstBinding = 8;
+    vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    write.dstBinding = 9;
+    vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    write.dstBinding = 0;
+    if (parent && parent->kv_stage) {
+        c->kv_stage = parent->kv_stage;
+        c->kv_stage_bytes = parent->kv_stage_bytes;
+    }
     if (workspace_bytes) {
         if (parent) {
             if (parent->workspace_bytes != workspace_bytes) { rc = VK_ERROR_INITIALIZATION_FAILED; goto fail; }
@@ -461,6 +497,12 @@ int citron_upload_region(Compute *c, Compute *owner, uint32_t offset) {
     VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
         .dstSet = c->set, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &db};
     vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    if (!c->kv_separate) {
+        for (uint32_t b = 8; b <= 9; ++b) {
+            write.dstBinding = b;
+            vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+        }
+    }
     VkCommandBuffer tmp;
     VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = c->commands, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
@@ -483,6 +525,120 @@ fail:
 }
 
 int citron_upload(Compute *c) { return citron_upload_region(c, NULL, 0); }
+
+#ifdef _WIN32
+// Dedicated VRAM that all processes use on the adapter with this LUID, from
+// the "GPU Adapter Memory" performance counter. The driver's heap budget
+// does not subtract it, and allocations beyond the difference fail.
+static uint64_t adapter_usage(const uint8_t luid[VK_LUID_SIZE]) {
+    LUID id;
+    memcpy(&id, luid, sizeof(id));
+    wchar_t path[128];
+    swprintf(path, 128, L"\\GPU Adapter Memory(luid_0x%08lX_0x%08lX_phys_0)\\Dedicated Usage",
+             (unsigned long)id.HighPart, (unsigned long)id.LowPart);
+    PDH_HQUERY query;
+    PDH_HCOUNTER counter;
+    PDH_FMT_COUNTERVALUE value;
+    uint64_t bytes = 0;
+    if (PdhOpenQueryW(NULL, 0, &query) != ERROR_SUCCESS) return 0;
+    if (PdhAddEnglishCounterW(query, path, 0, &counter) == ERROR_SUCCESS &&
+        PdhCollectQueryData(query) == ERROR_SUCCESS &&
+        PdhGetFormattedCounterValue(counter, PDH_FMT_LARGE, NULL, &value) == ERROR_SUCCESS)
+        bytes = (uint64_t)value.largeValue;
+    PdhCloseQuery(query);
+    return bytes;
+}
+#endif
+
+// Device-local heap budget of the selected GPU and the VRAM other processes
+// already use (Windows only; RADV's budget already subtracts it).
+int citron_device_memory(int gpu_index, uint64_t *budget, uint64_t *used, char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]) {
+    device_error[0] = 0;
+    *budget = *used = 0;
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+    VkInstanceCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    VkInstance instance;
+    VkResult rc = vkCreateInstance(&ii, NULL, &instance);
+    if (rc != VK_SUCCESS) return rc;
+    VkPhysicalDevice gpu;
+    VkPhysicalDeviceProperties props;
+    rc = select_gpu(instance, gpu_index, &gpu, &props, device_error);
+    if (rc == VK_SUCCESS) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT mb = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 mem = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &mb};
+        vkGetPhysicalDeviceMemoryProperties2(gpu, &mem);
+        for (uint32_t h = 0; h < mem.memoryProperties.memoryHeapCount; ++h)
+            if ((mem.memoryProperties.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mb.heapBudget[h] > *budget)
+                *budget = mb.heapBudget[h];
+#ifdef _WIN32
+        VkPhysicalDeviceIDProperties id = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &id};
+        vkGetPhysicalDeviceProperties2(gpu, &p2);
+        if (id.deviceLUIDValid) *used = adapter_usage(id.deviceLUID);
+#endif
+    }
+    vkDestroyInstance(instance, NULL);
+    return rc;
+}
+
+// Keep this group's K/V cache in host-cached system memory, zeroed, and bind
+// it at binding 8. The GPU reads the selected positions over PCIe.
+int citron_kv_buffer(Compute *c, uint32_t bytes, uint32_t stage_bytes) {
+    VkResult rc;
+    if (!bytes || c->kv_separate || c->local_buffer) return VK_ERROR_INITIALIZATION_FAILED;
+    VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    CHECK(vkCreateBuffer(c->device, &bi, NULL, &c->kv_buffer));
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(c->device, c->kv_buffer, &req);
+    VkPhysicalDeviceMemoryProperties mem;
+    vkGetPhysicalDeviceMemoryProperties(c->gpu, &mem);
+    VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    uint32_t i = 0;
+    while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
+           (mem.memoryTypes[i].propertyFlags & want) != want ||
+           (mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
+    if (i == mem.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
+    VkMemoryAllocateInfo alloc = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size, .memoryTypeIndex = i};
+    CHECK(vkAllocateMemory(c->device, &alloc, NULL, &c->kv_memory));
+    CHECK(vkBindBufferMemory(c->device, c->kv_buffer, c->kv_memory, 0));
+    CHECK(vkMapMemory(c->device, c->kv_memory, 0, bytes, 0, &c->kv_mapped));
+    memset(c->kv_mapped, 0, bytes);
+    c->kv_bytes = bytes;
+    VkDescriptorBufferInfo db = {c->kv_buffer, 0, bytes};
+    VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = c->set, .dstBinding = 8,
+        .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &db};
+    vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    // Prefill attention reads a VRAM copy that kv_stage_copy refills from
+    // the host cache before each layer. Later groups reuse the first one.
+    if (stage_bytes) {
+        if (stage_bytes < bytes) return VK_ERROR_INITIALIZATION_FAILED;
+        if (!c->kv_stage || c->kv_stage_bytes < stage_bytes) {
+            VkBufferCreateInfo si = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = stage_bytes,
+                .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+            CHECK(vkCreateBuffer(c->device, &si, NULL, &c->kv_stage));
+            vkGetBufferMemoryRequirements(c->device, c->kv_stage, &req);
+            i = 0;
+            while (i < mem.memoryTypeCount && (!(req.memoryTypeBits & (1u << i)) ||
+                   !(mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++i;
+            if (i == mem.memoryTypeCount) return VK_ERROR_FEATURE_NOT_PRESENT;
+            VkMemoryAllocateInfo sa = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                .allocationSize = req.size, .memoryTypeIndex = i};
+            CHECK(vkAllocateMemory(c->device, &sa, NULL, &c->kv_stage_memory));
+            CHECK(vkBindBufferMemory(c->device, c->kv_stage, c->kv_stage_memory, 0));
+            c->kv_stage_bytes = stage_bytes;
+            c->owns_stage = 1;
+        }
+        db = (VkDescriptorBufferInfo){c->kv_stage, 0, c->kv_stage_bytes};
+    }
+    write.dstBinding = 9;
+    vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    c->kv_separate = 1;
+    return VK_SUCCESS;
+fail:
+    return rc;
+}
 
 // Once the device copy is ready, replace the upload allocation with just
 // the host-visible ranges used by the recorded command buffers.
@@ -543,6 +699,14 @@ void *citron_transfer_address(Compute *c,uint64_t offset,uint32_t bytes) {
     if (!c->spans && (offset > c->mapped_bytes || bytes > c->mapped_bytes - offset)) return NULL;
     uint32_t host=transfer_offset(c,offset,bytes);
     return host==UINT32_MAX ? NULL : (char *)c->mapped+host;
+}
+
+// Prompt-cache transfers of a host K/V cache. It is mapped host-coherent
+// memory, so once the queue drains the caller copies the range directly.
+void *citron_host_kv_address(Compute *c, uint32_t offset, uint32_t bytes) {
+    if (!c->kv_separate || (offset & 3) || offset > c->kv_bytes || bytes > c->kv_bytes - offset) return NULL;
+    if (vkQueueWaitIdle(c->queue) != VK_SUCCESS) return NULL;
+    return (char *)c->kv_mapped + offset;
 }
 
 // Copy one chunk of occupied KV rows between the device and mapped staging.

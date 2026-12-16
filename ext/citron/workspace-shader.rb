@@ -110,10 +110,18 @@ module CitronWorkspaceShader
     uint = defs.key(%w[OpTypeInt 32 0])
     bool = defs.key(['OpTypeBool']) || '%ws_bool'
     arrays = defs.select { |_,v| v == ['OpTypeRuntimeArray',uint] }.keys
-    block = defs.find { |id,(op,ary,*rest)| op == 'OpTypeStruct' && rest.empty? && arrays.include?(ary) && !shader.match?(/OpMemberDecorate #{id} 0 NonWritable$/) }&.first
-    pointer = defs.key(['OpTypePointer','StorageBuffer',block])
-    arena = defs.key(['OpVariable',pointer,'StorageBuffer'])
-    abort "No word arena in #{source}" unless arena && shader.match?(/OpDecorate #{arena} Binding 0$/)
+    # The writable word array at binding 0. The K/V cache at binding 8 has
+    # the same type and stays outside the bank rewrite.
+    block = pointer = arena = nil
+    defs.each do |id,(op,ary,*rest)|
+      next unless op == 'OpTypeStruct' && rest.empty? && arrays.include?(ary) && !shader.match?(/OpMemberDecorate #{id} 0 NonWritable$/)
+      ptr = defs.key(['OpTypePointer','StorageBuffer',id])
+      var = defs.key(['OpVariable',ptr,'StorageBuffer'])
+      next unless var && shader.match?(/OpDecorate #{var} Binding 0$/)
+      block, pointer, arena = id, ptr, var
+      break
+    end
+    abort "No word arena in #{source}" unless arena
 
     definitions = +""
     constants = {}

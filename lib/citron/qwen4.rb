@@ -392,6 +392,12 @@ module Citron
       q, k, v, scratch, last, dim, kvheads, repeats, tiles, selected = args
       return super unless @batch >= 32 && @sparse && dim == 256 && repeats % 8 == 0 && tiles <= 132 && merge.first == 13
       heads = kvheads * repeats
+      if @host_kv
+        # These kernels read the VRAM copy (binding 9). Refill it with the
+        # rows before this batch; this batch's rows were written to both.
+        copy = [@position,kvheads*68,k,v]
+        @prompt_dispatches << [prompt_kernel('kv_stage_copy'),copy.pack('L*').ljust(64,"\0"),1024,2]
+      end
       if repeats == 8 && @batch >= 512
         # Independent tokens supply enough work to finish each K/V head in one group.
         params = [q,k,v,merge[3],last,selected,merge[2],heads,kvheads,@strides.fetch(selected)]
@@ -737,8 +743,8 @@ module Citron
 
     def write_attention_cache(vec,blocks,dim)
       return super unless dim == 256 && @capacity > meta('attention.indexer.top_k')
-      cache = reserve(@capacity * (blocks/2) * 17)
-      @kv_layout << [cache,(blocks/2)*17,1]
+      cache = reserve_kv(@capacity * (blocks/2) * 17)
+      @kv_layout << [cache,(blocks/2)*17,1,@host_kv]
       record(0,blocks/2,41,vec,cache,@position,blocks)
       cache
     end

@@ -75,6 +75,12 @@ Use `--langfix` to reduce unintended language switching in the answer. Citron sk
 
 Download Jason Titus’s [three-pass adapter](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/resolve/1574631bdf25566d969a65292cc41234da4228c8/mlx/default_t3/loop_adapter_mlx.safetensors) and pass its path with `--looped /path/to/loop_adapter_mlx.safetensors`. Add `--draft "$draft_gguf"` to use DFlash2 with the three-pass target.
 
+### Contexts Larger Than VRAM
+
+`--context-size` accepts up to the model's 1,048,576 tokens. When the arenas do not fit in VRAM, Citron keeps the K/V caches of the first attention layers in system memory and prints which layers it moved. Decode reads the selected positions of those caches over PCIe; the indexer's pooled keys stay in VRAM. Prefill attention reads a VRAM copy of each moved cache, refilled before the layer. Citron compares the arenas with the driver's VRAM budget, less the VRAM that other programs use, less `CITRON_VRAM_MARGIN_MIB` (default 256). To choose the layers, set `CITRON_HOST_KV=3,7`. To keep every cache in VRAM, set `CITRON_HOST_KV=none`.
+
+On an RX 7900 XTX that also drove the desktop, each moved layer cost about 1.5% of decode speed. A 945,623-token prompt with `--context-size 1048576` moved five layers, prefilled at 2,796 tokens/s and decoded at 163 tokens/s.
+
 ### Command-line Mode
 
 Without `--listen`, Citron reads a prompt from stdin and writes its response to stdout.

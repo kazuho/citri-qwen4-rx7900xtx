@@ -6,6 +6,7 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform Params {
     uint q,cache,scratch,last,selected,tiles,heads,kvheads,repeat_heads,selection_stride,scratch_stride,first;
 } p;
+#define KV_STAGE_READ
 #include "qwen4_kv.glsl"
 shared vec4 scores[2][16], peak[2];
 void main() {
@@ -22,7 +23,7 @@ void main() {
             uint at=base+block*8;
             float scale=cache_scale(base,block);
             for(uint side=0;side<2;side++) {
-                int packed=int(w[at+side*4+column/4]);
+                int packed=int(KV_READ[at+side*4+column/4]);
                 float k=scale*float(bitfieldExtract(packed,int(column%4)*8,8));
                 for(uint g=0;g<2;g++) for(uint h=0;h<4;h++) {
                     uint qi=p.q+(token*p.heads+head+g*4+h)*256+32*block+side*16+column;

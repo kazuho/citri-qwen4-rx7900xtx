@@ -6,14 +6,45 @@ module Citron
   # Single-sequence text decode. Each instance records a consecutive group of layers.
   class Graph
     KERNELS = %w[decode attention_tile prepare].freeze
+
+    # Layers whose K/V cache stays in system memory (Qwen4PromptGraph.groups
+    # picks them when VRAM is short). CITRON_HOST_KV=3,7 picks them by hand,
+    # CITRON_HOST_KV=none keeps every cache in VRAM.
+    class << self
+      attr_writer :host_kv_layers
+      def host_kv_layers = @host_kv_layers ||= []
+
+      def host_kv_setting
+        value = ENV['CITRON_HOST_KV'] or return nil
+        value.strip == 'none' ? [] : value.split(',').map { |i| Integer(i) }
+      end
+
+      # VRAM this process can allocate: the driver's device-local budget less
+      # what other processes use, less CITRON_VRAM_MARGIN_MIB (default 256).
+      def vram_limit
+        budget, used = Compute.device_memory(nil)
+        budget - used - Integer(ENV.fetch('CITRON_VRAM_MARGIN_MIB', '256')) * 1024**2
+      end
+
+      # Other device memory this process will allocate next to the target's
+      # groups, by name: the DFlash2 drafter's arena, a vision projector.
+      def extra_vram = @extra_vram ||= {}
+    end
     attr_reader :input, :output, :position, :checkpoints, :ctx
     attr_writer :storage_bytes
+    # Host K/V words of this group, and the VRAM copy shared by all groups.
+    attr_reader :kv_words
+    attr_accessor :kv_stage_words
     protected attr_reader :weights
 
     def initialize(model, layers, capacity, logits: false, greedy: false, batch: 1, owner: nil, start: 0)
       @model = model
       @owner, @region_start = owner, start
       @words = start
+      # Experiment: CITRON_HOST_KV=3,7 keeps the K/V cache of every group that
+      # contains one of these layers in system memory (binding 8).
+      @kv_words = 0
+      @host_kv = !(Graph.host_kv_layers & layers.to_a).empty?
       @batch = batch
       @strides = {}
       @temporary = {}
@@ -66,13 +97,18 @@ module Citron
 
     # RAM keeps one string per range. A file packs the ranges consecutively,
     # so a prefix restore must skip the unused suffix of each saved range.
+    # A host K/V cache is copied directly instead of through the staging range.
     def transfer_kv(ctx, tokens, kv, stored_tokens, pos)
       file = kv.is_a?(File)
-      @kv_layout.each do |offset,stride,ratio|
+      @kv_layout.each do |offset,stride,ratio,host|
         n = (tokens/ratio)*stride*4
         data = file ? kv.fileno : kv[pos]
-        result = Compute.transfer_kv(ctx,offset*4,@kv_scratch.first*4,@kv_scratch.last*4,n,
-                                     data,file ? pos : nil,!!stored_tokens)
+        result = if host
+                   Compute.transfer_host_kv(ctx,offset*4,n,data,file ? pos : nil,!!stored_tokens)
+                 else
+                   Compute.transfer_kv(ctx,offset*4,@kv_scratch.first*4,@kv_scratch.last*4,n,
+                                       data,file ? pos : nil,!!stored_tokens)
+                 end
         kv << result unless file || stored_tokens
         pos += file ? ((stored_tokens || tokens)/ratio)*stride*4 : 1
       end
@@ -90,6 +126,7 @@ module Citron
       paths = [decode_shader, attention_shader, 'prepare'].map { |k| shader_path(k) }
       Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime, upload: resident) do |ctx, arena|
         @ctx = ctx
+        Compute.check(Compute.kv_buffer(ctx, @kv_words*4, (@kv_stage_words || 0)*4)) if @kv_words.positive?
         name = Compute.device_name(ctx).to_s
         masks = workspace_masks if workspace_bytes
         set_masks = ->(id) { Compute.workspace_masks(ctx,*masks.fetch(id,[0,0])) } if masks
@@ -134,8 +171,9 @@ module Citron
           ranges = [[@position,@batch]] + extra_inputs.map { |addr,n| [addr,n*@batch] }
           ranges << [@input,input_width*@batch] unless previous
           ranges << [@output,@output_size*@batch] if readback
-          if lifetime && !@kv_layout.empty?
-            offset,stride, = @kv_layout.first
+          if lifetime && (entry = @kv_layout.find { |_,_,_,host| !host })
+            # Transfers of arena K/V pass through a range of the arena's own cache.
+            offset,stride, = entry
             @kv_scratch = [offset, [1024**2, @capacity*stride].min]
             ranges << @kv_scratch
           end
@@ -269,6 +307,14 @@ module Citron
     def reserve(words)
       offset = @words
       @words += words
+      offset
+    end
+
+    # K/V cache words: in the arena, or in the group's host K/V buffer.
+    def reserve_kv(words)
+      return reserve(words) unless @host_kv
+      offset = @kv_words
+      @kv_words += words
       offset
     end
 

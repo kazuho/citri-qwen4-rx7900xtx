@@ -158,6 +158,10 @@ static VALUE r_upload(VALUE self, VALUE ctx) {
     return INT2NUM(citron_upload(gpu(ctx)));
 }
 
+static VALUE r_kv_buffer(VALUE self, VALUE ctx, VALUE bytes, VALUE stage) {
+    return INT2NUM(citron_kv_buffer(gpu(ctx), NUM2UINT(bytes), NUM2UINT(stage)));
+}
+
 static VALUE r_finish(VALUE self, VALUE ctx) {
     return INT2NUM(citron_finish(gpu(ctx)));
 }
@@ -313,6 +317,40 @@ static VALUE r_transfer_kv(VALUE self, VALUE ctx, VALUE offset, VALUE scratch, V
     return data;
 }
 
+// A host K/V cache is mapped, so RAM and file caches copy it directly.
+static VALUE r_transfer_host_kv(VALUE self, VALUE ctx, VALUE offset, VALUE bytes, VALUE data,
+                                VALUE position, VALUE restore) {
+    uint32_t len = NUM2UINT(bytes);
+    int upload = RTEST(restore), fd = -1;
+    int64_t pos = 0;
+    if (!NIL_P(position)) {
+        fd = NUM2INT(data);
+        pos = NUM2LL(position);
+        if (fd < 0 || pos < 0 || pos > INT64_MAX - len) rb_raise(rb_eRangeError, "invalid KV file range");
+    } else if (upload) {
+        Check_Type(data, T_STRING);
+        if (RSTRING_LEN(data) < len) rb_raise(rb_eArgError, "KV checkpoint is shorter than the prefix");
+    } else {
+        data = rb_str_new(NULL, len);
+    }
+    char *mapped = citron_host_kv_address(gpu(ctx), NUM2UINT(offset), len);
+    if (!mapped) rb_raise(rb_eRuntimeError, "host KV checkpoint transfer failed");
+    if (fd >= 0) citron_transfer_file(fd, pos, mapped, len, upload);
+    else if (upload) memcpy(mapped, RSTRING_PTR(data), len);
+    else memcpy(RSTRING_PTR(data), mapped, len);
+    return data;
+}
+
+// [device-local heap budget, VRAM other processes use] in bytes.
+static VALUE r_device_memory(VALUE self, VALUE gpu_index) {
+    uint64_t budget, used;
+    char device_error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
+    int status = citron_device_memory(NIL_P(gpu_index) ? -1 : NUM2INT(gpu_index), &budget, &used, device_error);
+    if (*device_error) rb_raise(rb_eArgError, "%s", device_error);
+    if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
+    return rb_ary_new_from_args(2, ULL2NUM(budget), ULL2NUM(used));
+}
+
 static VALUE r_local_copies(VALUE self, VALUE ctx, VALUE copies, VALUE count) {
     citron_local_copies(gpu(ctx), citron_buffer_input(copies, sizeof(VkBufferCopy) * NUM2UINT(count)), NUM2UINT(count));
     return Qnil;
@@ -335,6 +373,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "host_table_offset", r_host_table_offset, 1);
     rb_define_singleton_method(mod, "upload_region", r_upload_region, 3);
     rb_define_singleton_method(mod, "upload", r_upload, 1);
+    rb_define_singleton_method(mod, "kv_buffer", r_kv_buffer, 3);
     rb_define_singleton_method(mod, "finish", r_finish, 1);
     rb_define_singleton_method(mod, "run", r_run, 1);
     rb_define_singleton_method(mod, "begin_prompt", r_begin_prompt, 1);
@@ -356,5 +395,7 @@ void citron_init_compute(VALUE citron) {
     rb_define_singleton_method(mod, "last_times", r_last_times, 3);
     rb_define_singleton_method(mod, "last_ticks", r_last_ticks, 3);
     rb_define_singleton_method(mod, "transfer_kv", r_transfer_kv, 8);
+    rb_define_singleton_method(mod, "transfer_host_kv", r_transfer_host_kv, 6);
+    rb_define_singleton_method(mod, "device_memory", r_device_memory, 1);
     rb_define_singleton_method(mod, "local_copies", r_local_copies, 3);
 }

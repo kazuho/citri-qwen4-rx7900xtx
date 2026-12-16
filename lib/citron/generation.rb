@@ -194,6 +194,7 @@ module Citron
       adaptive = DFlash2::AdaptiveWindow.new if adaptive
       rng,draft_rng = Random.new(seed),Random.new(seed ^ 0x85ebca6b)
       graph = DraftGraph.new(draft,width,target:model)
+      Graph.extra_vram['DFlash2 drafter'] = graph.vram_bytes
       taps = graph.taps
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
       Qwen4Verifier.open(model,capacity,gpu_index:gpu_index,langfix:langfix,candidates:candidates,sampling:sampling,taps:taps,looped:looped,batch:batch,device_features:true,prompt_tokens:ids.size-1) do |v|

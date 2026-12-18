@@ -86,6 +86,7 @@ module Citron
     end
 
     UI_DIRS = %w[deps/llama.cpp/ui/apps/chat/dist build/citron-ui/dist].map { |p| File.expand_path("../../#{p}", __dir__) }.freeze
+    KEEPALIVE_SECONDS = 1
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
 
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
@@ -268,7 +269,16 @@ module Citron
       res['Cache-Control'] = 'no-cache'
       res.chunked = true
       res.body = proc do |socket|
-        send_event = ->(obj) { socket.write("data: #{JSON.generate(obj)}\n\n") }
+        lock = Mutex.new
+        write = ->(text) { lock.synchronize { socket.write(text) } }
+        # The chat UI abandons a stream that sends nothing for a few seconds, as
+        # while the model loads or a long prompt fills; SSE comments keep it alive.
+        stop = Queue.new
+        keepalive = Thread.new do
+          write.call(": keepalive\n\n") while stop.pop(timeout: KEEPALIVE_SECONDS).nil?
+        rescue Errno::EPIPE, Errno::ECONNRESET, IOError
+        end
+        send_event = ->(obj) { write.call("data: #{JSON.generate(obj)}\n\n") }
         chunk = lambda do |field, value, finish, stats = nil|
           choice = chat ? {delta: field ? {field=>value} : {}} : {text: value || ''}
           event = base.merge(choices: [choice.merge(index: 0, finish_reason: finish)])
@@ -286,13 +296,16 @@ module Citron
         reason, usage, stats = generate.call { |field,value| chunk.call(field, value, nil, live_timings && live_timings.to_h) }
         chunk.call(nil,nil,reason,stats)
         send_event.call(base.merge(choices: [], usage: usage, timings: stats)) if include_usage
-        socket.write("data: [DONE]\n\n")
+        write.call("data: [DONE]\n\n")
       rescue Errno::EPIPE, Errno::ECONNRESET, IOError
         # Closing the browser stream unwinds the active GPU request.
       rescue StandardError => e
         warn "citron: #{e.full_message}"
         send_event.call(error: {type: 'server_error', message: 'Inference failed'})
-        socket.write("data: [DONE]\n\n")
+        write.call("data: [DONE]\n\n")
+      ensure
+        stop&.push(true)
+        keepalive&.join
       end
     end
 

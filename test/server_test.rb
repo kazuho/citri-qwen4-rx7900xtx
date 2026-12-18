@@ -1,9 +1,10 @@
 require 'minitest/autorun'
 require 'stringio'
+require 'tmpdir'
 require_relative '../lib/citron/server'
 
 class ServerTest < Minitest::Test
-  Request = Struct.new(:path,:request_method,:body) do
+  Request = Struct.new(:path,:request_method,:body,:query) do
     def [](name) = (name == 'content-type' ? 'application/json' : nil)
   end
   Response = Struct.new(:status,:body,:chunked) do
@@ -26,9 +27,9 @@ class ServerTest < Minitest::Test
     @server.instance_variable_set(:@cache, @cache)
   end
 
-  def request(data, path = '/v1/chat/completions', pieces: [])
+  def request(data, path = '/v1/chat/completions', pieces: [], query: {})
     res = Response.new(200)
-    req = Request.new(path, 'POST', JSON.generate(data))
+    req = Request.new(path, 'POST', JSON.generate(data), query)
     Citron::Vocab.stub(:tokens,[11,12]) do
       Citron::Vocab.stub(:piece, ->(_,i) { pieces.fetch(i) }) do
         generate = lambda do |ids, limit, timings:, sampling:, seed:, **, &emit|
@@ -192,6 +193,25 @@ class ServerTest < Minitest::Test
     end
     status,_ = request({model:'absent',prompt:'x'},'/v1/completions')
     assert_equal 404,status
+  end
+
+  def test_slot_protocol_uses_llama_count_fields
+    Dir.mktmpdir do |dir|
+      @server.instance_variable_set(:@slot_save_path, dir)
+      @server.instance_variable_set(:@fingerprint, 'model-fp')
+      saved = nil
+      @cache.define_singleton_method(:loaded?) { true }
+      @cache.define_singleton_method(:save_session) { |path, fingerprint:| saved = [path, fingerprint]; [7, 123] }
+      @cache.define_singleton_method(:restore_session) { |path, fingerprint:| [5, 77] }
+      File.write(File.join(dir, 'x.session'), 'x')
+      status, body = request({model: 'test-model', filename: 'x.session'}, '/slots/0', query: {'action' => 'save'})
+      assert_equal 200, status
+      assert_equal [7, 123], JSON.parse(body).values_at('n_saved', 'n_written')
+      assert_equal [File.join(dir, 'x.session'), 'model-fp'], saved
+      status, body = request({model: 'test-model', filename: 'x.session'}, '/slots/0', query: {'action' => 'restore'})
+      assert_equal 200, status
+      assert_equal [5, 77], JSON.parse(body).values_at('n_restored', 'n_read')
+    end
   end
 
   def test_requests_without_a_seed_sample_with_their_own

@@ -1,5 +1,7 @@
 require 'json'
 require 'securerandom'
+require 'digest/sha2'
+require 'uri'
 require 'webrick'
 require_relative '../citron'
 require_relative 'chat'
@@ -89,20 +91,21 @@ module Citron
     SAMPLE_FIELDS = %w[temperature reasoning_temperature top_k top_p min_p presence_penalty repetition_penalty].freeze
 
     def self.listen(path, host: '127.0.0.1', port: 8080, **options)
+      # API-only serving is supported; the bundled UI is used only when built.
       ui = UI_DIRS.find { |dir| File.file?(File.join(dir, 'index.html')) }
-      raise ArgumentError, 'Build the llama.cpp chat UI with rake chat_ui' unless ui
       app = new(path, **options)
       server = app.http(host, port, ui)
       yield server if block_given?
       url_host = host.include?(':') ? "[#{host}]" : host
-      warn "Citron chat UI at http://#{url_host}:#{port}/"
+      warn "Citron chat UI at http://#{url_host}:#{port}/" if ui
       server.start
     ensure
       app&.close
     end
 
     def initialize(path, context_size:, draft: nil, looped: nil, langfix: false, gpu_index: nil, cache_sessions: 4, cache_ram: 8192,
-                   cache_storage: :ram, mmproj: nil, model_id: nil, reasoning: Sampling::DEFAULT_EFFORT, seed: nil, max_output_tokens: nil, **sampling_options)
+                   cache_storage: :ram, mmproj: nil, slot_save_path: nil,
+                   reasoning: Sampling::DEFAULT_EFFORT, seed: draft ? 42 : 1, max_output_tokens: nil, model_id: nil, **sampling_options)
       @reasoning, @seed, @max_output_tokens = reasoning, seed, max_output_tokens
       @sampling_options = sampling_options
       @defaults = Sampling.new(reasoning: reasoning, draft: draft, **sampling_options)
@@ -110,7 +113,9 @@ module Citron
       @capacity = context_size
       Generation.validate_model(@model, @capacity)
       @name = model_id || @model.metadata.fetch('general.name', File.basename(path, '.gguf'))
+      raise ArgumentError, 'model id must not be empty' if @name.to_s.empty?
       @draft, @gpu_index = draft, gpu_index
+      @slot_save_path = slot_save_path && File.expand_path(slot_save_path)
       @vocab = Vocab.open(path)
       @end_thinking = Vocab.tokens(@vocab, '</think>').fetch(0)
       # Longest first, the order in which llama.cpp matches them.
@@ -121,6 +126,8 @@ module Citron
                                storage:cache_storage,images:@images)
       @slot = Mutex.new
       @created = Time.now.to_i
+      @last_tokens = 0
+      @fingerprint = Digest::SHA256.hexdigest([@name, @model.path, @capacity, @draft.to_s].join("\0"))[0, 12]
     end
 
     def close
@@ -130,9 +137,11 @@ module Citron
     end
 
     def http(host, port, ui)
-      server = WEBrick::HTTPServer.new(BindAddress: host, Port: port, DocumentRoot: ui, AccessLog: [],
+      options = {BindAddress: host, Port: port, AccessLog: [],
         DirectoryIndex: ['index.html'], MimeTypes: WEBrick::HTTPUtils::DefaultMimeTypes.merge(
-          'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm'))
+          'webmanifest'=>'application/manifest+json', 'mjs'=>'application/javascript', 'wasm'=>'application/wasm')}
+      options[:DocumentRoot] = ui if ui
+      server = WEBrick::HTTPServer.new(**options)
       %w[/v1 /props /slots /health /tools].each do |prefix|
         server.mount_proc(prefix) { |req,res| handle(req,res) }
       end
@@ -149,6 +158,16 @@ module Citron
                when '/props' then properties
                when '/tools' then []
                when '/slots' then [{id: 0, is_processing: @slot.locked?, n_ctx: @capacity}]
+               when '/slots/0'
+                 return error(res, 405, 'Use POST') unless method == 'POST'
+                 return slot_action(req, res)
+               when '/v1/status' then status
+               when '/v1/load'
+                 return error(res, 405, 'Use POST') unless method == 'POST'
+                 return load_model(res)
+               when '/v1/unload'
+                 return error(res, 405, 'Use POST') unless method == 'POST'
+                 return unload_model(req, res)
                when '/v1/models' then {object: 'list', data: [model]}
                when "/v1/models/#{@name}" then model
                when '/v1/chat/completions', '/v1/completions'
@@ -173,8 +192,79 @@ module Citron
 
     private
 
+    def status
+      {status: 'ok', started: @created, model: @name, loaded: @cache.loaded?, live_tokens: @last_tokens,
+       fingerprint: @fingerprint, context_size: @capacity, draft: !@draft.nil?}
+    end
+
+    def query_parameters(req)
+      raw = req.respond_to?(:query_string) ? req.query_string.to_s : ''
+      return URI.decode_www_form(raw).to_h unless raw.empty?
+      query = req.respond_to?(:query) ? req.query : nil
+      query.respond_to?(:to_h) ? query.to_h : {}
+    end
+
+    def load_model(res)
+      @slot.synchronize { @cache.load(sampling: @defaults) }
+      res.body = JSON.generate(status: 'loaded', loaded: @cache.loaded?)
+    end
+
+    # vram-mux's slot protocol: POST /slots/0?action=save|restore with a
+    # basename in the body. The response uses llama.cpp's count field names so
+    # the arbiter's existing save/restore accounting works unchanged.
+    def slot_action(req, res)
+      data = req.body.to_s.empty? ? {} : JSON.parse(req.body.to_s)
+      raise ArgumentError, 'expected a JSON object' unless data.is_a?(Hash)
+      return error(res, 404, 'Unknown model', 'model_not_found') if data['model'] && data['model'] != @name
+      action = query_parameters(req)['action'] || data['action']
+      raise ArgumentError, 'action must be save or restore' unless %w[save restore].include?(action)
+      filename = data['filename']
+      raise ArgumentError, 'filename is required' unless filename.is_a?(String) && !filename.empty?
+      raise ArgumentError, 'filename must be a basename' unless File.basename(filename) == filename && !%w[. ..].include?(filename)
+      raise ArgumentError, 'slot save path is not configured' unless @slot_save_path
+      path = File.join(@slot_save_path, filename)
+      return error(res, 404, 'session file not found') if action == 'restore' && !File.file?(path)
+      @slot.synchronize do
+        return error(res, 503, 'model is not loaded') unless @cache.loaded?
+        if action == 'save'
+          tokens, bytes = @cache.save_session(path, fingerprint: @fingerprint)
+          @last_tokens = tokens
+          res.body = JSON.generate(n_saved: tokens, n_written: bytes, filename: filename)
+        else
+          tokens, bytes = @cache.restore_session(path, fingerprint: @fingerprint)
+          @last_tokens = tokens
+          res.body = JSON.generate(n_restored: tokens, n_read: bytes, filename: filename)
+        end
+      end
+    rescue JSON::ParserError
+      error(res, 400, 'Invalid JSON')
+    rescue ArgumentError => e
+      error(res, 400, e.message)
+    end
+
+    def unload_model(req, res)
+      raw = query_parameters(req)['wait']
+      wait = raw.nil? ? 0.0 : Float(raw)
+      raise ArgumentError, 'wait must be a nonnegative number of seconds' unless wait.finite? && wait >= 0 && wait <= 3600
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + wait
+      until @slot.try_lock
+        if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+          return error(res, 409, 'a turn is running; unload did not drain')
+        end
+        sleep 0.05
+      end
+      begin
+        @cache.close
+        @last_tokens = 0
+      ensure
+        @slot.unlock
+      end
+      res.body = JSON.generate(status: 'unloaded', loaded: @cache.loaded?)
+    end
+
     def properties
       {role: 'model', model_alias: @name, model_path: File.basename(@model.path), total_slots: 1,
+       loaded: @cache.loaded?, fingerprint: @fingerprint,
        modalities: {vision: false, audio: false, video: false},
        chat_template: @model.metadata['tokenizer.chat_template'],
        chat_template_caps: {reasoning_effort_levels: Sampling::EFFORTS},
@@ -249,6 +339,7 @@ module Citron
         @slot.synchronize do
           reason, usage = run_completion(timings, ids, limit, seed, sampling, stops, conversation, chat && effort != 'off', reuse, cache_key, &emit)
           stats = timings.to_h
+          @last_tokens = stats[:cache_n] + stats[:prompt_n] + stats[:predicted_n]
           warn format("citron %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       base[:id], stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
                       stats[:predicted_n], stats[:predicted_per_second])

@@ -57,6 +57,38 @@ module Citron
       image.embeddings.byteslice(i*@width*4, @width*4)
     end
 
+    # The images a token history references, for a session file: index, digest,
+    # embeddings, rotary offsets and count per image, so a restore rebuilds them
+    # without re-encoding (D3: prepared embeddings live in the session file).
+    def save_entries(tokens)
+      indexes = tokens.select(&:negative?).map { |id| (-id - 1) / SPAN }.uniq
+      return [] if indexes.empty?
+      by_index, digests = @lock.synchronize do
+        [indexes.to_h { |index| [index, @by_index.fetch(index)] },
+         @by_digest.to_h { |digest, image| [image.index, digest] }]
+      end
+      indexes.map do |index|
+        image = by_index.fetch(index)
+        {index: index, digest: digests[index], embeddings: image.embeddings,
+         positions: image.positions.flatten.pack('L*'), n_pos: image.n_pos, count: image.count}
+      end
+    end
+
+    # Rebuild images from a session file so restored token histories resolve:
+    # rotary positions replay from the stored offsets, embeddings come verbatim.
+    def restore(entries)
+      @lock.synchronize do
+        entries.each do |entry|
+          image = Image.new(entry[:index], entry[:embeddings],
+                            entry[:positions].unpack('L*').each_slice(3).to_a, entry[:n_pos], entry[:count])
+          @by_index[image.index] = image
+          @by_digest[entry[:digest]] = image if entry[:digest]
+        end
+        @next = [ @next, entries.map { |entry| entry[:index] }.max + 1 ].max unless entries.empty?
+      end
+      nil
+    end
+
     private
 
     def evict

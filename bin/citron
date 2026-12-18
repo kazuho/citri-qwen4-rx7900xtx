@@ -67,6 +67,9 @@ parser = OptionParser.new do |opts|
     raise OptionParser::InvalidArgument, 'cache-size must be nonnegative' if v.negative?
     server_options[:cache_ram] = v
   end
+  opts.on('--slot-save-path DIR', 'Directory for /slots/0?action=save|restore session files') do |dir|
+    server_options[:slot_save_path] = dir
+  end
   opts.on('--model-id NAME', 'Model ID reported by the API (default: the GGUF general.name)') { |v| server_options[:model_id] = v }
   opts.on('--mmproj FILE', 'Accept images, encoded with this vision projector GGUF (default off)') do |file|
     raise OptionParser::InvalidArgument, 'mmproj file not found' unless File.file?(file)

@@ -273,13 +273,22 @@ class Citri::Engine::Qwen4::RX7900XTX
       offset
     end
 
-    # Page-aligned at both ends (4 KiB, the sparse binding page), and listed
-    # in kv_ranges.
+    # Page-aligned at both ends (the driver's sparse binding page, at least
+    # 4 KiB), and listed in kv_ranges.
     KV_PAGE = 1024
+
+    # KVRegion#layout re-checks these ranges against the page the driver
+    # reports, so reserve them to that page in the first place.
+    def kv_page
+      page = Compute.sparse_page / 4
+      page > KV_PAGE ? page : KV_PAGE
+    end
+
     def reserve_kv(words)
-      @words = (@words + KV_PAGE - 1) / KV_PAGE * KV_PAGE
+      page = kv_page
+      @words = (@words + page - 1) / page * page
       offset = reserve(words)
-      @words = (@words + KV_PAGE - 1) / KV_PAGE * KV_PAGE
+      @words = (@words + page - 1) / page * page
       @kv_ranges << [offset, @words - offset]
       offset
     end

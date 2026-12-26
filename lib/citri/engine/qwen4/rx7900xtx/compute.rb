@@ -117,5 +117,13 @@ class Citri::Engine::Qwen4::RX7900XTX
         free(handle) unless lifetime
       end
     end
+
+    # The sparse page the driver reports (0 without sparse support), probed
+    # once with a scratch context: build-time section layouts must align to
+    # what allocate_local validates, not to an assumed 4 KiB (RADV reports
+    # 64 KiB on Mesa 26.x/RDNA3).
+    def self.sparse_page(shader = File.join(ROOT, 'build/prepare.spv'), gpu_index: nil)
+      (@sparse_pages ||= {})[gpu_index] ||= open(1 << 20, shader, gpu_index: gpu_index) { |ctx, _| region_alignment(ctx) }
+    end
   end
 end

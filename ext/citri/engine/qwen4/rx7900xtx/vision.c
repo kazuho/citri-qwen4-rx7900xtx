@@ -10,6 +10,23 @@
 
 #include <string.h>
 
+#ifdef CITRI_HAS_WEBP
+#include <webp/decode.h>
+
+static bool is_webp_buf(const unsigned char *buf, size_t len) {
+    return len >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WEBP", 4) == 0;
+}
+
+static mtmd_bitmap *decode_webp_bitmap(const unsigned char *buf, size_t len) {
+    int nx = 0, ny = 0;
+    uint8_t *rgb = WebPDecodeRGB(buf, len, &nx, &ny);
+    if (!rgb) return NULL;
+    mtmd_bitmap *bitmap = (nx > 0 && ny > 0) ? mtmd_bitmap_init((uint32_t)nx, (uint32_t)ny, rgb) : NULL;
+    WebPFree(rgb);
+    return bitmap;
+}
+#endif
+
 static VALUE vision_class;
 
 struct vision {
@@ -93,8 +110,17 @@ static void free_chunk(struct image_chunk *c) {
 
 static void tokenize_image(mtmd_context *ctx, VALUE bytes, struct image_chunk *c) {
     StringValue(bytes);
-    struct mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
-    c->bitmap = mtmd_helper_bitmap_init_from_buf(ctx, (const unsigned char *)RSTRING_PTR(bytes), RSTRING_LEN(bytes), false, opt);
+    const unsigned char *buf = (const unsigned char *)RSTRING_PTR(bytes);
+    size_t len = (size_t)RSTRING_LEN(bytes);
+    c->bitmap.bitmap = NULL;
+    c->bitmap.video_ctx = NULL;
+#ifdef CITRI_HAS_WEBP
+    if (is_webp_buf(buf, len)) c->bitmap.bitmap = decode_webp_bitmap(buf, len);
+#endif
+    if (!c->bitmap.bitmap) {
+        struct mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+        c->bitmap = mtmd_helper_bitmap_init_from_buf(ctx, buf, len, false, opt);
+    }
     c->chunks = NULL;
     c->image = NULL;
     if (!c->bitmap.bitmap) rb_raise(rb_eArgError, "could not decode the image");
